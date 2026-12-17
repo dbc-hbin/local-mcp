@@ -1,0 +1,48 @@
+[package]
+name = "lmcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+blake3 = "1"
+cap-std = "4"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+git2 = { version = "0.20", default-features = false, features = ["vendored-libgit2"] }
+globset = "0.4"
+httpdate = "1"
+ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+jsonschema = { version = "0.37", default-features = false }
+pty-process = { version = "0.5.4", features = ["async"] }
+quick-xml = "0.38"
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream", "form"] }
+rmcp = { version = "3.15", default-features = false, features = ["server", "macros", "client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-native-tls", "transport-streamable-http-server"] }
+rquickjs = { version = "0.15", features = ["loader"] }
+rusqlite = "0.37"
+rustix = { version = "1", features = ["process", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.9"
+tokio = { version = "1", features = ["rt", "io-util", "net", "time", "signal", "macros", "sync", "process", "fs"] }
+tokio-tungstenite = "0.28"
+tower = {version="0.5", features=["util"]}
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+lmcp-desktop = { path = "../desktop" }
+lmcp-embedding = { path = "../embedding" }
+lopdf = { version = "0.45", default-features = false }
+pdf-inspector = "1.27.2"
+security-framework = "3"

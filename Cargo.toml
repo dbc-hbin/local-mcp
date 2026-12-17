@@ -1,0 +1,7 @@
+[workspace]
+members = ["crates/lmcp", "crates/desktop", "crates/embedding"]
+resolver = "3"
+
+[profile.release]
+lto = "thin"
+strip = true

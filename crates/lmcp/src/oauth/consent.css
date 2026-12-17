@@ -1,0 +1,10 @@
+html { color-scheme: light dark; font: 16px/1.55 system-ui, sans-serif; }
+body { margin: 0; color: #1c3042; background: #f0f4f6; }
+main { max-width: 36rem; background: white; margin: clamp(1rem,9vh,6rem) auto; border-radius: 1rem; border: 1px solid #c7d5dd; padding: clamp(1rem,5vw,2.5rem); }
+h1 { font-size: clamp(1.35rem,5vw,1.8rem); margin: 0 0 1em; letter-spacing: -.03em; }
+code { font: .9rem/1.55 ui-monospace, monospace; background: #eff4f6; padding: .08em .3em; border-radius: .3em; overflow-wrap: anywhere; }
+button { margin-top: .8rem; padding: .7rem 1.5rem; background: #076054; border: 0; border-radius: .6rem; color: white; font: 600 1rem system-ui; cursor: pointer; }
+button:hover { background: #084d45; }
+button:focus-visible { outline: 3px solid #28ac94; outline-offset: 3px; }
+@media (max-width: 44rem) { main { margin: .7rem; } button { width: 100%; } }
+@media (prefers-color-scheme: dark) { body { background: #10191f; color: #edf5f6; } main { background: #18262e; border-color: #364957; } code { background: #283e49; } button { background: #0e725f; } }
