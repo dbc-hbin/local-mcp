@@ -15,7 +15,7 @@ use std::{sync::mpsc, time::Duration};
 #[derive(Copy, Clone, PartialEq)]
 pub struct Frame {
     pub bounds: CGRect,
-    window: u32,
+    pub(super) window: u32,
     width: usize,
     height: usize,
     digest: blake3::Hash,

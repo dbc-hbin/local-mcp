@@ -5,6 +5,7 @@ mod ax;
 mod capture;
 mod input;
 mod keys;
+mod route;
 mod setup;
 use anyhow::{Context, Result, bail, ensure};
 use ax::{Element, Tree, bounds, copy_element, elements};
@@ -31,6 +32,7 @@ const STALE: &str = "StaleRef: window closed, changed or ambiguous; inspect wind
 const FRAME: &str = "StaleObservation: take a fresh full window screenshot";
 struct Observation {
     since: Instant,
+    front: Option<Element>,
     focus: Option<Element>,
 }
 struct Window {
@@ -89,6 +91,39 @@ impl Window {
         self.frame = None;
         self.dirty = true;
     }
+    fn prepare_background(
+        &self,
+        target: &route::Target,
+        click: bool,
+        guard: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        let inactive = ax::copy_bool(&self.owner, "AXFrontmost") == Some(false);
+        guard()?;
+        target.prepare()?;
+        if inactive {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline
+                && ax::copy_bool(&self.owner, "AXFrontmost") != Some(true)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        guard()?;
+        if click || !self.takes_keys() {
+            target.select_window()?;
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while !self.takes_keys() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        guard()
+    }
+
+    fn takes_keys(&self) -> bool {
+        let focus = copy_element(&self.owner, "AXFocusedUIElement");
+        ax::receives_keys(&self.owner, &self.root, focus.as_ref())
+    }
+
     fn act(&mut self, method: &str, args: &Value) -> Result<Value> {
         let obs = self
             .observation
@@ -99,53 +134,122 @@ impl Window {
         self.dirty = true;
         let check = || -> Result<()> {
             self.validate()?;
-            uninterrupted(obs.since)?;
-            if method != "axPress" {
-                ensure!(
-                    self.focused(),
-                    "BackgroundUnavailable: window is not focused; no takeover"
-                );
-                ensure!(
-                    obs.focus.is_some()
-                        && copy_element(&self.owner, "AXFocusedUIElement") == obs.focus,
-                    "UserIntervened: focus changed"
-                );
-                ensure!(
-                    CGPreflightPostEventAccess(),
-                    "Post event permission required"
-                );
-            }
-            Ok(())
+            uninterrupted(obs.since)
         };
         check()?;
-        match method {
-            "axPress" => {
-                self.tree
-                    .press(args["ref"].as_str().context(STALE)?, &self.root, check)?
-            }
-            "click" => {
+        if method == "axPress" {
+            self.tree
+                .press(args["ref"].as_str().context(STALE)?, &self.root, check)?;
+        } else {
+            let front = obs
+                .front
+                .context("BackgroundUnavailable: no frontmost application")?;
+            let background = front != self.owner;
+            let rect = self.validate()?;
+            let guard = || -> Result<()> {
+                ensure!(self.validate()? == rect, FRAME);
+                ensure!(
+                    copy_element(&ax::create_system_wide(), "AXFocusedApplication").as_ref()
+                        == Some(&front),
+                    "UserIntervened: front application changed"
+                );
+                uninterrupted(obs.since)
+            };
+            let focus = || copy_element(&self.owner, "AXFocusedUIElement");
+            guard()?;
+            ensure!(focus() == obs.focus, "UserIntervened: focus changed");
+            ensure!(
+                background || self.takes_keys(),
+                "BackgroundUnavailable: a different window in the front app receives keys"
+            );
+            let point = if method == "click" {
                 let f = basis.context(FRAME)?;
                 let point = f.point(
                     args["x"].as_u64().context(FRAME)?,
                     args["y"].as_u64().context(FRAME)?,
                 )?;
                 ensure!(self.pixels(Some(f), None)?.frame == f, FRAME);
-                ax::hit(point, &self.root)?;
-                input::click(pid, point, check)?;
+                if !background {
+                    ax::hit(point, &self.root)?;
+                }
+                Some((point, f.window))
+            } else {
+                None
+            };
+            let text = args["text"].as_str().unwrap_or_default();
+            let key = match method {
+                "press" => Some(keys::chord(args["key"].as_str().context("Expected key")?)?),
+                "type" => {
+                    ensure!(
+                        text.encode_utf16().count() <= 4096,
+                        "Type at most 4096 UTF-16 units"
+                    );
+                    None
+                }
+                "click" => None,
+                _ => bail!("Invalid input"),
+            };
+            // Prefer native insertion at the exact field's selection to PID-wide keys.
+            let inserted = if method == "type" && text.is_empty() {
+                true
+            } else if method == "type"
+                && background
+                && self.takes_keys()
+                && let Some(field) = &obs.focus
+                && copy_element(field, "AXWindow").as_ref() == Some(&self.root)
+            {
+                ax::insert_text(field, text, || {
+                    ensure!(
+                        focus() == obs.focus && self.takes_keys(),
+                        "UserIntervened: focus changed"
+                    );
+                    guard()
+                })?
+            } else {
+                false
+            };
+            if !inserted {
+                ensure!(
+                    CGPreflightPostEventAccess(),
+                    "Post event permission required"
+                );
+                let route = if background {
+                    let wid = ax::window_id(&self.root)
+                        .context("BackgroundUnavailable: unknown window ID")?;
+                    if let Some((_, frame_id)) = point {
+                        ensure!(wid == frame_id, FRAME);
+                    }
+                    let target = route::Target::new(pid, wid, rect)?;
+                    let was_key = self.takes_keys();
+                    self.prepare_background(&target, point.is_some(), guard)?;
+                    if was_key && point.is_none() && obs.focus.is_some() {
+                        ensure!(focus() == obs.focus, "UserIntervened: focus changed");
+                    }
+                    Some(target)
+                } else {
+                    None
+                };
+                let destination = focus();
+                let before_press = || -> Result<()> {
+                    ensure!(
+                        self.takes_keys(),
+                        "BackgroundUnavailable: cannot confirm target key window; inspect AX again"
+                    );
+                    if point.is_none() {
+                        ensure!(focus() == destination, "UserIntervened: focus changed");
+                    }
+                    guard()
+                };
+                match (point, route) {
+                    (Some((position, _)), Some(target)) => target.click(position, before_press)?,
+                    (Some((position, _)), None) => input::click(pid, position, || {
+                        ax::hit(position, &self.root)?;
+                        before_press()
+                    })?,
+                    (None, _) => input::keyboard(pid, key, text, before_press)?,
+                }
+                guard()?;
             }
-            "type" => input::keyboard(
-                pid,
-                None,
-                args["text"].as_str().context("Expected text")?,
-                check,
-            )?,
-            "press" => input::keyboard(
-                pid,
-                Some(args["key"].as_str().context("Expected key")?),
-                "",
-                check,
-            )?,
-            _ => bail!("Invalid input"),
         }
         uninterrupted(obs.since)?;
         Ok(
@@ -216,6 +320,7 @@ impl Window {
         self.validate()?;
         self.observation = Some(Observation {
             since,
+            front: copy_element(&ax::create_system_wide(), "AXFocusedApplication"),
             focus: copy_element(&self.owner, "AXFocusedUIElement"),
         });
         Ok(result)

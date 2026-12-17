@@ -92,18 +92,18 @@ pub fn click(pid: i32, point: CGPoint, check: impl Fn() -> Result<()>) -> Result
 }
 pub fn keyboard(
     pid: i32,
-    key: Option<&str>,
+    key: Option<(u16, Flags)>,
     text: &str,
     check: impl Fn() -> Result<()>,
 ) -> Result<()> {
-    let (code, flags) = if let Some(name) = key {
-        crate::keys::chord(name)?
-    } else {
-        (0, Flags::empty())
-    };
+    let (code, flags) = key.unwrap_or((0, Flags::empty()));
+    let source = Source::new(CGEventSourceStateID::HIDSystemState)
+        .context("Cannot create keyboard source")?;
+    Source::set_local_events_suppression_interval(Some(&source), 0.0);
     let send = |chunk: &[u16]| -> Result<()> {
         let event = |down| {
-            CGEvent::new_keyboard_event(None, code, down).context("Cannot construct key event")
+            CGEvent::new_keyboard_event(Some(&source), code, down)
+                .context("Cannot construct key event")
         };
         let pair = [event(true)?, event(false)?];
         check()?;
@@ -116,13 +116,12 @@ pub fn keyboard(
                 };
             }
             CGEvent::post_to_pid(pid, Some(&e));
+            if key.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
         }
         Ok(())
     };
-    ensure!(
-        text.encode_utf16().count() <= 4096,
-        "Type at most 4096 UTF-16 units"
-    );
     let mut chunk = Vec::with_capacity(20);
     for ch in text.chars() {
         if chunk.len() + ch.len_utf16() > 20 {

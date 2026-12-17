@@ -1,9 +1,10 @@
 //! Adapted from can1357/oh-my-pi 800b23dd6c35b194ff8529141a265759e7f06b79
 //! crates/pi-natives/src/desktop (MIT, see ../LICENSE).
+//! Window targeting and text insertion adapted from 745aa29ba5db65fc6d744c539f344581a7f47d78.
 use anyhow::{Context, Result, ensure};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
+    CFArray, CFBoolean, CFRange, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
 };
 use serde_json::{Value, json};
 use std::{
@@ -144,6 +145,91 @@ pub fn label(item: &AXUIElement) -> String {
         .or_else(|| copy_string(item, "AXDescription"))
         .unwrap_or_default()
 }
+// OMP 19.7.1 maps the AX object itself, not a window title or an approximate rectangle.
+pub(super) fn window_id(window: &AXUIElement) -> Option<u32> {
+    type GetWindow = unsafe extern "C" fn(&AXUIElement, *mut u32) -> AXError;
+    static GET: std::sync::LazyLock<Option<GetWindow>> = std::sync::LazyLock::new(|| {
+        // SAFETY: the private AX symbol has the AXUIElementRef, CGWindowID* ABI.
+        unsafe {
+            let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"_AXUIElementGetWindow".as_ptr());
+            (!symbol.is_null()).then(|| std::mem::transmute::<*mut libc::c_void, GetWindow>(symbol))
+        }
+    });
+    let mut id = 0;
+    // SAFETY: the retained window and writable ID live through the synchronous call.
+    (unsafe { (*GET)?(window, &mut id) } == AXError::Success && id != 0).then_some(id)
+}
+
+pub(super) fn receives_keys(owner: &Element, root: &Element, focus: Option<&Element>) -> bool {
+    let window = copy_element(owner, "AXFocusedWindow");
+    let element_window = focus.and_then(|e| copy_element(e, "AXWindow"));
+    match window {
+        Some(w) => w == *root && element_window.as_ref().is_none_or(|w| w == root),
+        None => element_window.as_ref() == Some(root),
+    }
+}
+
+fn selection(item: &Element) -> Option<CFRange> {
+    let value = copy_attribute(item, "AXSelectedTextRange")?
+        .downcast::<AXValue>()
+        .ok()?;
+    let mut range = CFRange {
+        location: 0,
+        length: 0,
+    };
+    // SAFETY: the accessor checks the requested type before writing a CFRange.
+    unsafe { value.value(AXValueType::CFRange, NonNull::from(&mut range).cast()) }.then_some(range)
+}
+
+// False means no write was attempted. Never replay an uncertain AX write as keys.
+pub(super) fn insert_text(
+    item: &Element,
+    text: &str,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    if !matches!(
+        copy_string(item, "AXRole").as_deref(),
+        Some("AXTextField" | "AXTextArea" | "AXComboBox")
+    ) || copy_string(item, "AXSubrole").as_deref() == Some("AXSecureTextField")
+    {
+        return Ok(false);
+    }
+    let attr = CFString::from_str("AXSelectedText");
+    let mut settable = 0;
+    // SAFETY: the Boolean out parameter and attribute live through this call.
+    let result = unsafe { item.is_attribute_settable(&attr, NonNull::from(&mut settable)) };
+    if result != AXError::Success || settable == 0 {
+        return Ok(false);
+    }
+    let (Some(value), Some(range)) = (copy_string(item, "AXValue"), selection(item)) else {
+        return Ok(false);
+    };
+    let start = usize::try_from(range.location)?;
+    let end = start
+        .checked_add(usize::try_from(range.length)?)
+        .context("Invalid selection")?;
+    let mut units: Vec<_> = value.encode_utf16().collect();
+    ensure!(
+        end <= units.len(),
+        "StaleObservation: text selection changed"
+    );
+    units.splice(start..end, text.encode_utf16());
+    let expected = String::from_utf16(&units)?;
+    let insert = CFString::from_str(text);
+    check()?;
+    ensure!(
+        selection(item) == Some(range) && copy_string(item, "AXValue") == Some(value),
+        "StaleObservation: text selection changed"
+    );
+    // SAFETY: item, attribute and replacement remain retained through the setter.
+    let result = unsafe { item.set_attribute_value(&attr, &insert) };
+    ensure!(
+        result == AXError::Success && copy_string(item, "AXValue") == Some(expected),
+        "AxUnconfirmed: inspect the field before entering more text"
+    );
+    Ok(true)
+}
+
 pub fn hit(point: CGPoint, window: &Element) -> Result<()> {
     let system = create_system_wide();
     let mut out = ptr::null();

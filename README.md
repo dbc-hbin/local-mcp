@@ -1,18 +1,59 @@
 # Local MCP
 
-한 사용자의 여러 MCP 연결이 Rust 데몬 하나에서 작업을 이어간다. 로컬 stdio, OpenAI 터널, OAuth로 보호하는 Streamable HTTP를 지원한다. 공개 도구는 `exec_read`와 `exec`다. [설계와 검증 기준](docs/design.md)
+Local MCP는 Apple Silicon Mac에서 실행하는 1인용 Rust MCP 서버다. 한 클라이언트에서 빌드를 시작하고 다른 클라이언트에서 같은 작업 ID로 로그를 읽거나 터미널에 입력할 수 있다. 클라이언트를 닫아도 데몬과 작업은 계속 실행된다.
 
-## 로컬 실행
+[빠른 시작](#빠른-시작) · [파일과 검색](#파일-도구-시작하기) · [작업 복구](#연결을-끊은-뒤-같은-요청-이어받기) · [브라우저와 Mac 제어](#chrome과-macos-computer) · [설계와 검증 기준](docs/design.md)
 
-macOS에서 빌드하려면 Rust 1.89 이상, Xcode 명령줄 도구의 C 컴파일러와 macOS SDK, SQLite 3.38 이상과 개발 헤더가 필요하다. 저장소 루트에서 실행한다.
+| 연결할 곳 | 연결 방식 | 필요한 설정 |
+| --- | --- | --- |
+| 로컬 MCP 클라이언트 | `lmcp stdio` | 실행 중인 데몬과 바이너리의 절대 경로 |
+| [ChatGPT](#chatgpt-여러-openai-터널) | OpenAI Secure MCP Tunnel | 터널별 ID와 런타임 키 |
+| [Gemini](#gemini-https와-oauth) | Streamable HTTP와 OAuth | 공개 HTTPS 주소와 로컬 승인 |
+
+**모든 연결은 같은 폴더와 권한을 공유한다.** 서로 신뢰하지 않는 사용자에게 한 데몬을 공유하지 않는다. 처음에는 파일 접근 폴더가 없고 셸, 브라우저, Mac 제어와 외부 MCP는 꺼져 있다.
+
+## 빠른 시작
+
+### 1. Mac에서 데몬 시작하기
+
+Rust 1.89 이상, Xcode 명령줄 도구와 macOS SDK, SQLite 3.38 이상과 개발 헤더가 필요하다. Node.js나 별도 터널 키는 로컬 실행에 필요 없다. 저장소 루트에서 다음 명령을 실행한다.
 
 ```sh
 cargo build --locked -p lmcp
-./target/debug/lmcp start
-./target/debug/lmcp status --json
+export PATH="$PWD/target/debug:$PATH"
+lmcp start
+lmcp status --json
+command -v lmcp
 ```
 
-MCP 클라이언트의 실행 파일에는 빌드된 `lmcp`의 절대 경로를, 인자에는 `["stdio"]`를 지정한다. 데몬이 먼저 실행되어 있어야 한다. `stdio`를 여러 번 실행해도 데몬과 JSON 저장소는 하나다. 클라이언트를 닫아도 데몬은 계속 실행된다.
+상태 응답에서 데몬의 `instance_id`와 `pid`를 확인한다. 마지막 줄에 출력된 실행 파일의 절대 경로를 다음 단계에 사용한다. 위 PATH 설정은 현재 터미널에만 적용된다.
+
+### 2. MCP 클라이언트에 등록하기
+
+`mcpServers` 형식을 쓰는 클라이언트에서는 `command`를 앞서 확인한 경로로 바꾼다. 다른 형식에서도 실행 파일은 같고 인자는 `stdio` 하나다.
+
+```json
+{
+  "mcpServers": {
+    "local-mcp": {
+      "command": "/absolute/path/to/local-mcp/target/debug/lmcp",
+      "args": ["stdio"]
+    }
+  }
+}
+```
+
+### 3. 연결 확인하기
+
+클라이언트에 읽기 전용 도구 `exec_read`와 변경 가능한 도구 `exec`가 보이면 `exec_read`에 다음 인자를 보낸다. 폴더 접근 권한 없이도 결과에 `42`가 표시된다.
+
+```json
+{"code":"text(6 * 7)"}
+```
+
+이제 [작업 폴더를 읽기 전용으로 등록](#파일-도구-시작하기)하거나 아래 예제로 두 클라이언트 사이에서 값을 공유할 수 있다. 데몬에 연결할 수 없다면 `lmcp status --json`으로 실행 여부를 확인한다. 데몬과 클라이언트에서 같은 데이터 디렉터리를 지정해야 한다.
+
+## 데몬 관리
 
 - `lmcp init`은 개인 데이터 디렉터리만 준비한다. `start`도 디렉터리가 없으면 생성한다.
 - `lmcp serve`는 포그라운드 실행, `restart`는 교체, `stop`은 현재 연결한 인스턴스 종료다. 종료하면 셀과 저장 값이 사라진다.
@@ -64,10 +105,10 @@ text(await tool.read({ path: "operation://update-title-01" }));
 처음에는 승인 폴더가 없다. 데몬을 실행한 OS 사용자만 신뢰하는 환경에서 사용한다. 승인 폴더는 모든 로컬 클라이언트가 공유하고, 기본값으로 `exec`에 파일 변경을 허용하므로 조회만 필요하다면 폴더를 추가하기 **전에** 읽기 전용으로 설정한다.
 
 ```sh
-./target/debug/lmcp config set read-only true
-./target/debug/lmcp root add "$PWD"
-./target/debug/lmcp root list --json
-./target/debug/lmcp config get --json
+lmcp config set read-only true
+lmcp root add "$PWD"
+lmcp root list --json
+lmcp config get --json
 ```
 
 절대 경로로 승인한 첫 번째 폴더가 상대 경로의 기준이다. 나머지는 목록에 나온 절대 경로로 접근한다. 데몬 전용 데이터와 작업 폴더는 겹치면 안 된다. 상위 경로(`..`)와 작업 폴더 안의 심볼릭 링크는 거절한다. 설정은 데이터 폴더의 `config.toml`에 저장되고 다음 파일 호출부터 적용된다.
@@ -109,8 +150,8 @@ text(await tool.apply_patch({
 **셸은 기본적으로 꺼져 있다.** 승인 폴더는 명령의 시작 위치만 제한한다. 명령은 데몬 사용자 권한으로 실행되므로 폴더 밖에도 접근할 수 있다. 로컬 클라이언트를 모두 신뢰할 때만 다음 명령으로 허용한다. 변경은 다음 호출부터 적용된다.
 
 ```sh
-./target/debug/lmcp config set read-only false
-./target/debug/lmcp config set shell true
+lmcp config set read-only false
+lmcp config set shell true
 ```
 
 `exec`에서 `tool.bash`를 호출한다. 각 호출은 새 Bash를 시작한다. `workdir`을 생략하면 첫 번째 승인 폴더를 쓴다. 셸 프로필을 읽지 않으며 PATH, HOME, 사용자와 언어 등 기본 환경만 전달한다.
@@ -283,6 +324,8 @@ await tab.close();
 ```
 
 Computer는 macOS 접근성·화면 기록 권한을 자동으로 요청하지 않는다. `computer.window({app:"Finder"})`는 한 개의 열린 창만 선택한다. `win.ax()`, `win.axDelta()`, `image(await win.screenshot())`, `win.zoom({x,y,width,height})`로 확인하고 `win.ref(ref).press()` 등으로 조작한다. 입력 후에는 다시 관찰한다. 포커스 변경, 만료된 참조 또는 사용자 개입 시 중지하고 상태를 확인한다. `computer.run(async ({desktop}) => …)` 안에서도 원래 진입점의 권한이 적용된다.
+
+창이 다른 앱 뒤에 있어도 `win.type("검증")`, `win.press("enter")`, `win.click(x, y)`을 사용할 수 있다. 키 입력은 대상 앱 안에서 어느 창이 키를 받는지 확인한 뒤 보낸다. 클릭 좌표는 직전에 찍은 전체 창 스크린샷의 픽셀 기준이다. 다른 창으로 입력이 갈 수 있거나 macOS에서 창을 지정할 수 없으면 `BackgroundUnavailable`로 중지한다. 사용자 창의 포커스를 가져오는 방식으로 재시도하지 않는다.
 
 ### 검색·문서·결과
 

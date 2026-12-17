@@ -91,21 +91,21 @@ pub(crate) fn catalog() -> Value {
     );
     add(
         "click",
-        "Left-click in full screenshot pixels on an already focused, unobstructed target. No takeover.",
+        "Left-click this window in full screenshot pixels, including in the background. Observe again afterwards. No takeover.",
         false,
         json!({"id":string,"x":coordinate,"y":coordinate}),
         &["id", "x", "y"],
     );
     add(
         "press",
-        "Send a key chord (e.g. cmd+shift+p) to an observed, focused window only.",
+        "Send a key chord (e.g. cmd+shift+p) to the observed window without raising it. Requires a confirmed key destination.",
         false,
         json!({"id":string,"key":string}),
         &["id", "key"],
     );
     add(
         "type",
-        "Type Unicode text in the observed, focused window without changing the clipboard.",
+        "Insert Unicode text into the observed window's focused field, including in the background. Does not change the clipboard.",
         false,
         json!({"id":string,"text":string}),
         &["id", "text"],
