@@ -20,7 +20,10 @@ use tokio::{
     time::timeout,
 };
 
-use crate::workspace::Workspace;
+use crate::{
+    delivery::{Batch, Destination, Event, Notice},
+    workspace::Workspace,
+};
 use output::{Chunk, Output};
 use transport::Process;
 
@@ -97,11 +100,16 @@ struct Registry {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Jobs(Arc<Mutex<Registry>>);
+pub(crate) struct Jobs {
+    registry: Arc<Mutex<Registry>>,
+    pub(crate) destination: Destination,
+}
 
 type Input = Box<dyn AsyncWrite + Send + Unpin>;
 struct Job {
     id: u64,
+    started: Instant,
+    owner: Destination,
     name: Option<String>,
     cwd: PathBuf,
     pty: bool,
@@ -116,6 +124,7 @@ struct Job {
 #[derive(Default)]
 struct State {
     output: Output,
+    notice: Notice,
     ready: bool,
     end: Option<End>,
     stopping: bool,
@@ -175,7 +184,14 @@ impl Job {
         result
     }
 
-    fn collect(&self, observe: Duration, deadline: Instant) -> Result<Value> {
+    fn completion(&self, state: &State) -> Value {
+        let mut result = self.summary(state);
+        add_chunk(&mut result, state.output.preview());
+        result["path"] = format!("proc://{}", self.id).into();
+        result
+    }
+
+    fn collect(&self, observe: Duration, deadline: Instant, owner: bool) -> Result<Value> {
         let _claim = self
             .consumer
             .try_lock()
@@ -198,6 +214,13 @@ impl Job {
         let mut state = self.state.lock().unwrap();
         let mut result = self.summary(&state);
         let finished = state.end.is_some();
+        if owner {
+            if finished {
+                state.notice.clear();
+            } else {
+                state.notice.publish();
+            }
+        }
         add_chunk(&mut result, state.output.collect(finished));
         Ok(result)
     }
@@ -246,8 +269,48 @@ fn add_chunk(result: &mut Value, chunk: Chunk) {
 }
 
 impl Jobs {
+    pub(crate) fn push_result(&self, id: u64) -> Option<Value> {
+        let job = self.get(id).ok()?;
+        let ws = Workspace::shell(false, Instant::now() + OBSERVE).ok()?;
+        let state = job.state.lock().unwrap();
+        (job.authorized(&ws) && state.notice.pending()).then(|| job.completion(&state))
+    }
+
+    pub(crate) fn completions(&self, before: Instant) -> (Vec<Value>, Batch) {
+        let jobs: Vec<_> = self
+            .registry
+            .lock()
+            .unwrap()
+            .finished
+            .iter()
+            .filter(|j| {
+                j.started < before
+                    && self.destination.accepts(&j.owner)
+                    && j.state.lock().unwrap().notice.pending()
+            })
+            .cloned()
+            .collect();
+        let mut batch = Batch::default();
+        let mut items = Vec::new();
+        if !jobs.is_empty()
+            && let Ok(ws) = Workspace::shell(false, Instant::now() + OBSERVE)
+        {
+            for job in jobs {
+                let state = job.state.lock().unwrap();
+                if !job.authorized(&ws) || !batch.claim(&state.notice) {
+                    continue;
+                }
+                items.push(job.completion(&state));
+                if items.len() == 8 {
+                    break;
+                }
+            }
+        }
+        (items, batch)
+    }
+
     fn get(&self, id: u64) -> Result<Arc<Job>> {
-        let registry = self.0.lock().unwrap();
+        let registry = self.registry.lock().unwrap();
         registry
             .live
             .iter()
@@ -264,7 +327,7 @@ impl Jobs {
         let id = match query {
             Query::List => {
                 let jobs: Vec<_> = {
-                    let r = self.0.lock().unwrap();
+                    let r = self.registry.lock().unwrap();
                     r.live.iter().chain(&r.finished).cloned().collect()
                 };
                 return Ok(Value::Array(
@@ -321,7 +384,11 @@ impl Jobs {
         let job = self.get(id)?;
         ensure!(job.authorized(&ws), "job workspace is no longer approved");
         drop(ws);
-        job.collect(duration(yield_time_ms)?, deadline)
+        job.collect(
+            duration(yield_time_ms)?,
+            deadline,
+            self.destination.accepts(&job.owner),
+        )
     }
 
     pub(crate) fn bash(&self, args: Value, deadline: Instant) -> Result<Value> {
@@ -361,8 +428,9 @@ impl Jobs {
         let startup = spec.ready.map(service::Ready::prepare).transpose()?;
         let ws = Workspace::shell(true, deadline)?;
         let cwd = ws.workdir(spec.workdir.as_deref().unwrap_or("."))?;
+        let immediate = spec.background || suffix.is_some() || observation.is_zero();
         let job = {
-            let mut registry = self.0.lock().unwrap();
+            let mut registry = self.registry.lock().unwrap();
             ensure!(!registry.closing, "daemon shutting down");
             ensure!(
                 !named || !registry.live.iter().any(|j| j.name == spec.name),
@@ -393,6 +461,8 @@ impl Jobs {
             } = transport::spawn(command, &cwd, pty)?;
             let job = Arc::new(Job {
                 id,
+                started: Instant::now(),
+                owner: self.destination.clone(),
                 name: spec.name,
                 cwd,
                 pty,
@@ -407,6 +477,10 @@ impl Jobs {
                 retired: Notify::new(),
             });
             registry.live.push(job.clone());
+            let receipt = immediate.then(|| {
+                job.state.lock().unwrap().notice.publish();
+                job.inspect(false, false)
+            });
             tokio::spawn(self.clone().monitor(
                 job.clone(),
                 child,
@@ -414,13 +488,13 @@ impl Jobs {
                 timeout_seconds,
                 startup,
             ));
+            if let Some(receipt) = receipt {
+                return Ok(receipt);
+            }
             job
         };
         drop(ws);
-        if spec.background || suffix.is_some() || observation.is_zero() {
-            return Ok(job.inspect(false, false));
-        }
-        job.collect(observation, deadline)
+        job.collect(observation, deadline, true)
     }
 
     async fn monitor(
@@ -527,7 +601,7 @@ impl Jobs {
                 (None, None)
             }
         };
-        let mut registry = self.0.lock().unwrap();
+        let mut registry = self.registry.lock().unwrap();
         let mut state = job.state.lock().unwrap();
         state.end = Some(End {
             exit_code,
@@ -540,13 +614,16 @@ impl Jobs {
         if registry.finished.len() > RETAINED {
             registry.finished.pop_front();
         }
+        if state.notice.pending() {
+            job.owner.notify(Event::Job(job.id));
+        }
         job.changed.notify_all();
         job.retired.notify_waiters();
     }
 
     pub(crate) async fn shutdown(&self) -> Result<()> {
         let live = {
-            let mut r = self.0.lock().unwrap();
+            let mut r = self.registry.lock().unwrap();
             r.closing = true;
             r.live.clone()
         };

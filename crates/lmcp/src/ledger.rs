@@ -24,13 +24,14 @@ pub(crate) struct Ledger(Arc<Mutex<Connection>>);
 
 pub(crate) enum Claim {
     Start(Operation),
-    Replay(Output),
+    Replay { output: Output, yielded: bool },
 }
 
 #[derive(Clone)]
 pub(crate) struct Operation(Arc<Run>);
 struct Run {
     ledger: Ledger,
+    scope: String,
     id: String,
     keyed: bool,
     semantic: bool,
@@ -137,11 +138,15 @@ impl Ledger {
             let bytes = storage::payload(&tx, &id, false)?;
             tx.commit()?;
             drop(db);
-            return Ok(Claim::Replay(serde_json::from_slice(&bytes)?));
+            return Ok(Claim::Replay {
+                output: serde_json::from_slice(&bytes)?,
+                yielded,
+            });
         }
         tx.commit()?;
         Ok(Claim::Start(Operation(Arc::new(Run {
             ledger: self.clone(),
+            scope,
             id,
             keyed: key.is_some(),
             semantic,
@@ -151,6 +156,10 @@ impl Ledger {
 }
 
 impl Operation {
+    pub(crate) fn permits(&self, ws: &Workspace) -> bool {
+        self.0.scope == digest(ws.revision())
+    }
+
     pub(crate) fn semantic(&self) -> bool {
         self.0.semantic
     }

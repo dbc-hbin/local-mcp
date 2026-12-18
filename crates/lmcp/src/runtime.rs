@@ -1,32 +1,40 @@
+mod cells;
+
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use crate::ledger::{Claim, Ledger, Operation};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use cells::{Cell, Cells};
 use rquickjs::{
     Context, Ctx, Error, Exception, Result as JsResult, Runtime, Value, function::Func,
 };
 use serde_json::Value as Json;
 use tokio::sync::{Semaphore, oneshot};
-use uuid::Uuid;
 
 const MIB: usize = 1024 * 1024;
 const WORKERS: u32 = 4;
 const CELL_TIME: Duration = Duration::from_secs(3);
-const RETENTION: Duration = Duration::from_secs(60);
 const TIMEOUT: &str = "JavaScript execution time limit exceeded";
 pub(crate) type Output = Result<Vec<Emission>, String>;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Emission {
     Text(String),
     Image { mime: String, data: String },
     Audio { mime: String, data: String },
 }
 impl Emission {
+    fn size(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Image { data, .. } | Self::Audio { data, .. } => data.len(),
+        }
+    }
+
     pub(crate) fn into_json(self) -> Json {
         match self {
             Self::Text(text) => text.into(),
@@ -45,7 +53,7 @@ pub(crate) struct Engine {
     ledger: Ledger,
     workers: Arc<Semaphore>,
     store: Arc<Mutex<Store>>,
-    cells: Arc<Mutex<HashMap<String, Pending>>>,
+    pub(crate) cells: Arc<Cells>,
     pub(crate) search: Arc<crate::search::Search>,
     pub(crate) adapters: crate::catalog::Adapters,
     pub(crate) jobs: crate::jobs::Jobs,
@@ -74,16 +82,42 @@ impl Store {
     }
 }
 
-struct Pending {
-    expires: Instant,
-    // None while a waiter holds the sole claim. Never hold the registry lock while waiting.
-    receiver: Option<mpsc::Receiver<Output>>,
+// The interruption budget counts guest execution, not time blocked in native
+// calls or asleep on a timer. The wall deadline bounds the whole continuation.
+#[derive(Clone)]
+pub(crate) struct Budget {
+    pub deadline: Instant,
+    active: std::rc::Rc<std::cell::Cell<Instant>>,
+}
+
+impl Budget {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            deadline: now + Duration::from_secs(300),
+            active: std::rc::Rc::new(std::cell::Cell::new(now + CELL_TIME)),
+        }
+    }
+
+    pub fn expired(&self) -> bool {
+        Instant::now() >= self.active.get()
+    }
+
+    pub fn resume(&self, since: Instant) {
+        self.active
+            .set((self.active.get() + since.elapsed()).min(self.deadline));
+    }
+}
+
+pub(crate) struct Reply {
+    pub items: Vec<Emission>,
+    pub yielded: bool,
 }
 
 enum Delivery {
     Finished,
-    Initial(oneshot::Sender<Output>),
-    Remaining(mpsc::SyncSender<Output>),
+    Initial(oneshot::Sender<Result<Reply, String>>),
+    Remaining(Arc<Cell>),
 }
 
 struct Emissions {
@@ -95,10 +129,7 @@ struct Emissions {
 
 impl Emissions {
     fn push(&mut self, item: Emission) -> Result<(), &'static str> {
-        let size = match &item {
-            Emission::Text(text) => text.len(),
-            Emission::Image { data, .. } | Emission::Audio { data, .. } => data.len(),
-        };
+        let size = item.size();
         if self.count >= 32 || self.bytes + size > 16 * MIB {
             return Err("cell output limit exceeded");
         }
@@ -123,12 +154,18 @@ impl Engine {
     }
 
     pub(crate) async fn drain(&self) {
+        self.adapters.stop();
         if let Ok(_permits) = self.workers.acquire_many(WORKERS).await {
             self.workers.close();
         }
     }
 
-    pub(crate) async fn run(&self, read_only: bool, code: String, connection: &str) -> Output {
+    pub(crate) async fn run(
+        &self,
+        read_only: bool,
+        code: String,
+        connection: &str,
+    ) -> Result<Reply, String> {
         if code.len() > MIB || code.trim().is_empty() || code.contains('\0') {
             return Err("code must be nonempty JavaScript without NUL, at most 1 MiB".into());
         }
@@ -145,8 +182,8 @@ impl Engine {
             let _permit = permit;
             let operation = match engine.ledger.claim(read_only, &code, &connection) {
                 Ok(Claim::Start(operation)) => operation,
-                Ok(Claim::Replay(output)) => {
-                    let _ = send.send(output);
+                Ok(Claim::Replay { output, yielded }) => {
+                    let _ = send.send(output.map(|items| Reply { items, yielded }));
                     return;
                 }
                 Err(error) => {
@@ -198,11 +235,12 @@ impl Engine {
             match delivery {
                 Delivery::Finished => unreachable!(),
                 Delivery::Initial(tx) => {
-                    let _ = tx.send(output);
+                    let _ = tx.send(output.map(|items| Reply {
+                        items,
+                        yielded: false,
+                    }));
                 }
-                Delivery::Remaining(tx) => {
-                    let _ = tx.send(output);
-                }
+                Delivery::Remaining(cell) => engine.cells.finish(&cell, output),
             }
         });
         tokio::time::timeout(CELL_TIME + Duration::from_secs(1), receive)
@@ -217,67 +255,26 @@ impl Engine {
         if !matches!(emissions.delivery, Delivery::Initial(_)) {
             return Ok(());
         }
-        let id = format!("cell_{}", Uuid::new_v4());
-        let (send, receive) = mpsc::sync_channel(1);
-        let mut cells = self.cells.lock().map_err(|_| "cell registry unavailable")?;
-        let now = Instant::now();
-        cells.retain(|_, cell| cell.expires > now);
-        if cells.len() >= 8 {
-            return Err("too many uncollected cells".into());
-        }
-        cells.insert(
-            id.clone(),
-            Pending {
-                expires: now + RETENTION,
-                receiver: Some(receive),
-            },
-        );
-        drop(cells);
+        let cell = Arc::new(Cell::new(self.jobs.destination.clone(), operation.clone()));
         emissions.items.push(Emission::Text(
-            serde_json::json!({"cell_id": id}).to_string(),
+            serde_json::json!({"cell_id": cell.id}).to_string(),
         ));
         if let Err(error) = operation.yielded(&emissions.items) {
             emissions.items.pop();
-            self.cells
-                .lock()
-                .map_err(|_| "cell registry unavailable")?
-                .remove(&id);
             return Err(error.to_string());
         }
+        self.cells.register(cell.clone());
         let Delivery::Initial(initial) =
-            std::mem::replace(&mut emissions.delivery, Delivery::Remaining(send))
+            std::mem::replace(&mut emissions.delivery, Delivery::Remaining(cell))
         else {
             unreachable!()
         };
         // A retry may recover the handoff even if the first client is gone.
-        let _ = initial.send(Ok(std::mem::take(&mut emissions.items)));
+        let _ = initial.send(Ok(Reply {
+            items: std::mem::take(&mut emissions.items),
+            yielded: true,
+        }));
         Ok(())
-    }
-
-    fn wait(&self, id: &str, deadline: Instant) -> Output {
-        if Instant::now() >= deadline {
-            return Err(TIMEOUT.into());
-        }
-        let receiver = {
-            let mut cells = self.cells.lock().map_err(|_| "cell registry unavailable")?;
-            cells.retain(|_, cell| cell.expires > Instant::now());
-            cells
-                .get_mut(id)
-                .ok_or("unknown, expired or already consumed cell_id")?
-                .receiver
-                .take()
-                .ok_or("cell already has a waiter")?
-        };
-        let result = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-        let mut cells = self.cells.lock().map_err(|_| "cell registry unavailable")?;
-        if matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) {
-            if let Some(cell) = cells.get_mut(id) {
-                cell.receiver = Some(receiver);
-            }
-            return Err("cell is still running; wait again".into());
-        }
-        cells.remove(id);
-        result.map_err(|_| "JavaScript worker stopped")?
     }
 
     fn execute(
@@ -287,7 +284,7 @@ impl Engine {
         emissions: Arc<Mutex<Emissions>>,
         operation: &Operation,
     ) -> Result<(), String> {
-        let deadline = Instant::now() + CELL_TIME;
+        let budget = Budget::new();
         let runtime = Runtime::new().map_err(|_| "could not initialize QuickJS")?;
         // Even an already evaluated bootstrap module is otherwise importable by
         // name. Resolve no guest imports, including entries in QuickJS's cache.
@@ -299,8 +296,10 @@ impl Engine {
         runtime.set_max_stack_size(512 * 1024);
         let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = exited.clone();
+        let clock = budget.clone();
+        let adapters = self.adapters.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || {
-            stop.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline
+            stop.load(std::sync::atomic::Ordering::Relaxed) || clock.expired() || adapters.stopped()
         })));
         let context =
             Context::full(&runtime).map_err(|_| "could not initialize QuickJS context")?;
@@ -315,15 +314,15 @@ impl Engine {
                     }),
                 )
                 .map_err(|e| e.to_string())?;
-            self.install(&ctx, read_only, deadline, emissions, operation)
+            self.install(&ctx, read_only, budget.deadline, emissions, operation)
                 .and_then(|()| {
-                    crate::tools::run(&ctx, code, read_only, self, deadline, operation, &exited)
+                    crate::tools::run(&ctx, code, read_only, self, &budget, operation, &exited)
                 })
                 .map_err(|error| script_error(&ctx, error))
         });
         if exited.load(std::sync::atomic::Ordering::Relaxed) {
             Ok(())
-        } else if Instant::now() >= deadline {
+        } else if budget.expired() {
             Err(TIMEOUT.into())
         } else {
             result
@@ -485,7 +484,7 @@ impl Engine {
                     .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
                 let args = serde_json::json!({"cell_id": id});
                 let values = recorded(&ctx, &waits, "cell.wait", &args, || {
-                    let items = engine.wait(&id, deadline)?;
+                    let items = engine.cells.wait(&id, deadline, &engine.jobs.destination)?;
                     let values = items.into_iter().map(Emission::into_json).collect();
                     Ok(Json::Array(values))
                 })?;

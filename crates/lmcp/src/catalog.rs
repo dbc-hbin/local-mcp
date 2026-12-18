@@ -6,12 +6,21 @@ use std::{sync::LazyLock, time::Instant};
 
 #[derive(Clone, Default)]
 pub(crate) struct Adapters {
+    stopping: tokio::sync::watch::Sender<bool>,
     browser: browser::Manager,
     computer: computer::Manager,
     external: external::Manager,
 }
 
 impl Adapters {
+    pub fn stop(&self) {
+        self.stopping.send_replace(true);
+    }
+
+    pub fn stopped(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
     pub async fn shutdown(&self) {
         tokio::join!(
             self.browser.shutdown(),
@@ -30,21 +39,23 @@ impl Adapters {
         Workspace::snapshot(false, deadline)?.authorize(ns, mutation)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(!remaining.is_zero(), "adapter deadline exceeded");
+        let mut stopping = self.stopping.subscribe();
         tokio::runtime::Handle::current().block_on(async {
-            tokio::time::timeout(remaining, async {
+            let call = tokio::time::timeout(remaining, async {
                 match ns {
                     "browser" => self.browser.invoke(method, args).await,
                     "computer" => self.computer.invoke(method, args).await,
                     "mcp" => self.external.invoke(method, args).await,
                     _ => bail!("unknown adapter"),
                 }
-            })
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
+            });
+            tokio::select! {
+                biased;
+                _ = stopping.wait_for(|v| *v) => bail!("daemon shutting down; delivery may be uncertain"),
+                result = call => result.map_err(|_| anyhow::anyhow!(
                     "{name} timed out; delivery may be uncertain, do not resubmit blindly"
-                )
-            })?
+                ))?,
+            }
         })
     }
 }
@@ -66,7 +77,7 @@ static REGISTRY: LazyLock<Value> = LazyLock::new(|| {
     let mut catalog = json!({
         "tool":{
             "find":builtin("Rank snippets by English sentence embeddings on this Mac. Narrow path for broad projects. Returns scores and scan limits.",true,&["query"],&[("query","string"),("path","string"),("limit","integer")]),
-            "read":builtin("Read files, documents, line ranges, proc://ID, operation://ID, local://ID.log or git://status|diff|log. Request an outline or BLAKE3 digest explicitly.",true,&["path"],&[("path","string"),("outline","boolean"),("hash","boolean")]),
+            "read":builtin("Read files, documents, line ranges, proc://ID, cell://CELL_ID (non-consuming status and full continuation), operation://ID, local://ID.log or git://status|diff|log. Request an outline or BLAKE3 digest explicitly.",true,&["path"],&[("path","string"),("outline","boolean"),("hash","boolean")]),
             "glob":builtin("Find paths by glob; continue a snapshot with cursor.",true,&[],&[("path","string"),("cursor","string"),("limit","integer")]),
             "grep":builtin("Search by Rust regex or literal. For subsequent pages supply cursor instead of pattern.",true,&[],&[("pattern","string"),("literal","boolean"),("path","string"),("cursor","string"),("limit","integer")]),
             "write":builtin("Replace a text file, send exact stdin to proc://ID, or request cancellation with empty content to proc://ID/kill.",false,&["path","content"],&[("path","string"),("content","string"),("eof","boolean")]),

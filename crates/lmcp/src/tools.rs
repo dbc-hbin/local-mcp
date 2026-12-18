@@ -58,6 +58,13 @@ impl Request {
             "bash" => jobs.bash(self.args, deadline),
             "wait" => jobs.wait(self.args, deadline),
             "read" if path.starts_with("proc://") => jobs.read(self.args, deadline),
+            "read" if path.starts_with("cell://") => {
+                ensure!(
+                    self.args.as_object().unwrap().len() == 1,
+                    "expected read({path})"
+                );
+                engine.cells.read(&path[7..], deadline)
+            }
             "write" if path.starts_with("proc://") => jobs.write(self.args, deadline),
             "read"
                 if path.starts_with("operation://")
@@ -129,10 +136,11 @@ pub fn run<'js>(
     code: String,
     read_only: bool,
     engine: &Engine,
-    deadline: Instant,
+    budget: &crate::runtime::Budget,
     operation: &Operation,
     exited: &std::sync::atomic::AtomicBool,
 ) -> JsResult<()> {
+    let deadline = budget.deadline;
     let queue = Rc::new(RefCell::new(VecDeque::new()));
     let calls = Rc::downgrade(&queue);
     let dispatch = Function::new(
@@ -225,6 +233,12 @@ pub fn run<'js>(
         if exited.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
         }
+        if engine.adapters.stopped() || budget.expired() {
+            return Err(Exception::throw_message(
+                ctx,
+                "cell stopped or deadline exceeded",
+            ));
+        }
         match state {
             Err(Error::WouldBlock) if !queue.borrow().is_empty() => (),
             Err(Error::WouldBlock) if !timers.borrow().is_empty() => {
@@ -232,7 +246,12 @@ pub fn run<'js>(
                 if when >= deadline {
                     return Err(Exception::throw_message(ctx, "timer exceeds cell deadline"));
                 }
-                std::thread::sleep(when.saturating_duration_since(Instant::now()));
+                let start = Instant::now();
+                std::thread::sleep(when.saturating_duration_since(start));
+                budget.resume(start);
+                if engine.adapters.stopped() {
+                    return Err(Exception::throw_message(ctx, "daemon shutting down"));
+                }
                 callback.call::<_, ()>(())?;
                 continue;
             }
@@ -244,9 +263,7 @@ pub fn run<'js>(
             }
             other => return other,
         }
-        if Instant::now() >= deadline {
-            return Err(Exception::throw_message(ctx, "cell deadline exceeded"));
-        }
+        let start = Instant::now();
         // Independent file reads can fan out. All mutations and stateful adapters are barriers.
         let batch: Vec<Call<'js>> = {
             let mut pending = queue.borrow_mut();
@@ -297,6 +314,7 @@ pub fn run<'js>(
                     .collect()
             })
         };
+        budget.resume(start);
         for ((resolve, reject), result) in callbacks.into_iter().zip(results) {
             match result {
                 Ok(value) => resolve.call::<_, ()>((ctx.json_parse(value.to_string())?,))?,

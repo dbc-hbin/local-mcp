@@ -246,21 +246,12 @@ fn rank(ws: &Workspace, query: &str, texts: &[&String]) -> Result<Vec<Option<f64
     if texts.is_empty() {
         return Ok(Vec::new());
     }
-    let start = Instant::now();
     let model =
         lmcp_embedding::SentenceEmbedding::english().context("semantic search is unavailable")?;
-    let check = || -> Result<()> {
-        ws.check()?;
-        ensure!(
-            start.elapsed() < Duration::from_secs(3),
-            "local embedding timed out"
-        );
-        Ok(())
-    };
     let embed = |text: &str| -> Result<_> {
-        check()?;
+        ws.check()?;
         let vector = model.vector(text);
-        check()?;
+        ws.check()?;
         Ok(vector.and_then(|v| {
             let norm = v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
             (norm > 0.0).then_some((v, norm))

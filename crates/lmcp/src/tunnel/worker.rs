@@ -2,7 +2,7 @@
 //! No local listening socket, subprocess or per-tunnel engine. Only a terminal
 //! upload is retried: its frozen body never goes back through the tool router.
 use super::{Tunnel, connect, credential};
-use crate::runtime::Engine;
+use crate::{mcp::Inbox, runtime::Engine};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
@@ -137,7 +137,7 @@ fn client(secret: &[u8], id: &str) -> Result<Client> {
         .build()?)
 }
 
-async fn dispatch(router: Router, cmd: Command) -> Result<Vec<u8>> {
+async fn dispatch(router: Router, cmd: Command, inbox: Inbox) -> Result<Vec<u8>> {
     let mut reply = json!({"channel":"main","request_id":cmd.request_id});
     if cmd.command_type == "session_termination" {
         reply["resp_code"] = 204.into();
@@ -145,6 +145,7 @@ async fn dispatch(router: Router, cmd: Command) -> Result<Vec<u8>> {
     } else {
         let rpc = cmd.jsonrpc.context("missing jsonrpc")?;
         let mut builder = Request::post("/mcp")
+            .extension(inbox)
             .header("host", "localhost")
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream");
@@ -207,13 +208,14 @@ async fn deliver(
     url: String,
     router: Router,
     cmd: Command,
+    inbox: Inbox,
 ) -> Result<Option<HeaderValue>> {
     let shard = HeaderValue::from_str(&cmd.shard_token)?;
     ensure!(
         !shard.is_empty() && !cmd.request_id.is_empty(),
         "missing tunnel correlation"
     );
-    let body = axum::body::Bytes::from(dispatch(router, cmd).await?);
+    let body = axum::body::Bytes::from(dispatch(router, cmd, inbox.clone()).await?);
     for attempt in 0..5 {
         let result = client
             .post(&url)
@@ -224,6 +226,7 @@ async fn deliver(
             .await;
         if let Ok(response) = &result {
             if response.status().is_success() {
+                inbox.delivered();
                 return Ok(hint(response.headers()));
             }
             if response.status() == StatusCode::NOT_FOUND {
@@ -450,6 +453,7 @@ async fn poll(
                 format!("{base}/response"),
                 router.clone(),
                 cmd,
+                Inbox::tunnel(&tunnel.id),
             );
             workers.spawn(async move {
                 let outcome = if let Some(end) = deadline {

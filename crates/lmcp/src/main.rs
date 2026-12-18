@@ -5,6 +5,7 @@ mod catalog;
 mod computer;
 mod control;
 mod daemon;
+mod delivery;
 mod edits;
 mod external;
 mod jobs;

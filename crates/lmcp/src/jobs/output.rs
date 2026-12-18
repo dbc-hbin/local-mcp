@@ -23,6 +23,16 @@ impl Output {
         self.history.render(self.completion_collected, true).0
     }
 
+    pub(super) fn preview(&self) -> Chunk {
+        let mut preview = HeadTail::<8192>::default();
+        preview.push(&self.history.head);
+        let (a, b) = self.history.tail.as_slices();
+        preview.push(a);
+        preview.push(b);
+        preview.omitted += self.history.omitted;
+        preview.render(true, true).0
+    }
+
     pub(super) fn collect(&mut self, finished: bool) -> Chunk {
         if finished && self.completion_collected {
             return self.snapshot();

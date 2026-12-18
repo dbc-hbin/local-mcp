@@ -13,7 +13,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
@@ -240,13 +240,14 @@ async fn authenticate(State(s): State<Server>, mut req: Request, next: Next) -> 
         return challenge();
     };
     match store::run(s.clone(), move |db| {
-        Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM grants WHERE access=? AND access_until>unixepoch() AND expires>unixepoch())", [hash], |r| r.get::<_,bool>(0))?)
+        Ok(db.query_row("SELECT id FROM grants WHERE access=? AND access_until>unixepoch() AND expires>unixepoch()", [hash], |r| r.get::<_,String>(0)).optional()?)
     }).await {
-        Ok(true) => {
+        Ok(Some(grant)) => {
             req.headers_mut().remove(header::AUTHORIZATION);
+            req.extensions_mut().insert(crate::mcp::Inbox::oauth(grant));
             next.run(req).await
         }
-        Ok(false) => challenge(),
+        Ok(None) => challenge(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
