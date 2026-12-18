@@ -366,6 +366,7 @@ impl<'a> Scan<'a> {
             scan.load_ignore(&dir, &local)?;
             local.push(name);
             let meta = dir.symlink_metadata(name)?;
+            ensure!(!ws.is_private(&meta), "daemon data is private");
             ensure!(meta.is_file() || meta.is_dir(), "unsupported search target");
             if scan.ignored(&local, meta.is_dir()) {
                 return Ok(scan);
@@ -459,6 +460,9 @@ impl<'a> Scan<'a> {
                 continue;
             }
             let meta = dir.symlink_metadata(&name)?;
+            if self.ws.is_private(&meta) {
+                continue;
+            }
             let path = local.join(&name);
             if self.ignored(&path, meta.is_dir()) {
                 continue;

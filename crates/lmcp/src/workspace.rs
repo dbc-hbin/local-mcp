@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use cap_std::fs::Dir;
+use cap_std::fs::{Dir, Metadata, MetadataExt as _};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -29,7 +29,7 @@ pub enum RootCommand {
 #[derive(Subcommand)]
 pub enum ConfigCommand {
     Get,
-    /// Change read-only policy or opt in to unsandboxed commands (true or false)
+    /// Change a workspace or tool permission (true or false)
     Set {
         #[arg(value_enum)]
         key: Setting,
@@ -41,6 +41,8 @@ pub enum ConfigCommand {
 #[derive(Clone, clap::ValueEnum)]
 pub enum Setting {
     ReadOnly,
+    /// Allow local absolute paths outside approved folders, excluding daemon data
+    AllFiles,
     Shell,
     External,
     Computer,
@@ -61,6 +63,7 @@ struct Config {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Tools {
+    all_files: bool,
     shell: bool,
     external: bool,
     computer: bool,
@@ -166,6 +169,7 @@ pub fn manage(command: Command, data: &Path, json: bool) -> Result<()> {
         Command::Config(ConfigCommand::Set { key, value }) => {
             let flag = match key {
                 Setting::ReadOnly => &mut policy.read_only,
+                Setting::AllFiles => &mut config.tools.all_files,
                 Setting::Shell => &mut config.tools.shell,
                 Setting::External => &mut config.tools.external,
                 Setting::Computer => &mut config.tools.computer,
@@ -188,6 +192,7 @@ pub fn manage(command: Command, data: &Path, json: bool) -> Result<()> {
     }
     if json {
         let mut report = serde_json::to_value(&config.workspace)?;
+        report["all_files"] = config.tools.all_files.into();
         report["shell"] = config.tools.shell.into();
         report["external"] = config.tools.external.into();
         report["computer"] = config.tools.computer.into();
@@ -196,6 +201,7 @@ pub fn manage(command: Command, data: &Path, json: bool) -> Result<()> {
         println!("{report}");
     } else {
         println!("read-only: {}", config.workspace.read_only);
+        println!("all-files: {}", config.tools.all_files);
         println!("shell: {}", config.tools.shell);
         println!("semantic: {}", config.tools.semantic);
         println!(
@@ -211,6 +217,8 @@ pub fn manage(command: Command, data: &Path, json: bool) -> Result<()> {
 
 pub struct Workspace {
     roots: Vec<(PathBuf, Dir)>,
+    approved: usize,
+    private_dir: (u64, u64),
     tools: Tools,
     read_only: bool,
     revision: String,
@@ -252,8 +260,27 @@ impl Workspace {
                 config.tools.browser,
             ))?);
         }
-        for root in policy.roots {
-            let real = canonical_root(&root, &data)?;
+        let approved = policy.roots.len();
+        let mut paths = policy.roots;
+        if config.tools.all_files {
+            revision.push_str(":all-files");
+            // Explicit roots still determine the default working directory.
+            if paths.is_empty() {
+                let home = std::env::home_dir()
+                    .context("cannot locate home")?
+                    .canonicalize()?;
+                ensure!(!home.starts_with(&data), "home is inside daemon data");
+                paths.push(home);
+            }
+            paths.push(PathBuf::from("/"));
+        }
+        let private = fs::metadata("..")?;
+        for (index, root) in paths.into_iter().enumerate() {
+            let real = if index < approved {
+                canonical_root(&root, &data)?
+            } else {
+                root.clone()
+            };
             ensure!(
                 root == real,
                 "approved folder changed; reapprove its canonical path"
@@ -269,6 +296,8 @@ impl Workspace {
         }
         let ws = Self {
             roots,
+            approved,
+            private_dir: (private.dev(), private.ino()),
             tools: config.tools,
             read_only: policy.read_only,
             revision,
@@ -296,7 +325,7 @@ impl Workspace {
     }
 
     pub(crate) fn settings(&self) -> serde_json::Value {
-        serde_json::json!({"semantic":self.tools.semantic,"roots":self.roots.len(),"read_only":self.read_only,"shell":self.tools.shell,"external":self.tools.external,"browser":self.tools.browser,"computer":self.tools.computer})
+        serde_json::json!({"semantic":self.tools.semantic,"roots":self.approved,"all_files":self.tools.all_files,"read_only":self.read_only,"shell":self.tools.shell,"external":self.tools.external,"browser":self.tools.browser,"computer":self.tools.computer})
     }
 
     pub(crate) fn authorize(&self, namespace: &str, mutate: bool) -> Result<()> {
@@ -344,6 +373,11 @@ impl Workspace {
         &self.revision
     }
 
+    // Compare directory identity, not spelling: macOS also accepts case aliases.
+    pub(crate) fn is_private(&self, meta: &Metadata) -> bool {
+        (meta.dev(), meta.ino()) == self.private_dir
+    }
+
     pub fn resolve(&self, path: &str) -> Result<(&Dir, PathBuf)> {
         let (_, dir, relative) = self.locate(path)?;
         Ok((dir, relative))
@@ -376,10 +410,13 @@ impl Workspace {
                 _ => bail!("parent traversal is not allowed"),
             }
             match root.symlink_metadata(&clean) {
-                Ok(meta) => ensure!(
-                    !meta.is_symlink(),
-                    "symbolic links are not allowed in workspace paths"
-                ),
+                Ok(meta) => {
+                    ensure!(!self.is_private(&meta), "daemon data is private");
+                    ensure!(
+                        !meta.is_symlink(),
+                        "symbolic links are not allowed in workspace paths"
+                    );
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 Err(e) => return Err(e.into()),
             }

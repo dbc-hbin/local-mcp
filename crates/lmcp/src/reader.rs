@@ -202,6 +202,10 @@ pub(crate) fn read(ws: &Workspace, args: Value) -> Result<Value> {
 }
 
 fn list(ws: &Workspace, dir: Dir) -> Result<Value> {
+    ensure!(
+        !ws.is_private(&dir.dir_metadata()?),
+        "daemon data is private"
+    );
     let mut entries = Vec::new();
     let mut bytes = 0;
     for entry in dir.entries()? {
@@ -212,6 +216,9 @@ fn list(ws: &Workspace, dir: Dir) -> Result<Value> {
             .into_string()
             .map_err(|_| anyhow::anyhow!("directory contains a non-UTF-8 name"))?;
         if entry.file_type()?.is_dir() {
+            if ws.is_private(&entry.metadata()?) {
+                continue;
+            }
             name.push('/');
         }
         bytes += name.len() + usize::from(!entries.is_empty());

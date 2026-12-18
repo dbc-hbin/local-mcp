@@ -25,6 +25,11 @@ pub(super) fn read(ws: &Workspace, method: &str) -> Result<Value> {
         _ => anyhow::bail!("expected git://status, git://diff or git://log"),
     };
     let root = ws.workdir(".")?.canonicalize()?;
+    // libgit2 walks the worktree independently of Workspace::resolve.
+    ensure!(
+        !std::fs::canonicalize("..")?.starts_with(&root),
+        "Git worktree contains daemon data; approve a separate repository"
+    );
     let (dir, path) = ws.resolve(".git")?;
     let metadata = dir
         .open_dir(path)
