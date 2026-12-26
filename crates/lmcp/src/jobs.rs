@@ -1,4 +1,6 @@
 //! Daemon-owned terminal sessions. A transport connection never owns a child.
+mod notices;
+mod notify;
 mod output;
 mod service;
 mod transport;
@@ -21,7 +23,7 @@ use tokio::{
 };
 
 use crate::{
-    delivery::{Batch, Destination, Event, Notice},
+    delivery::{Destination, Event, Notice},
     workspace::Workspace,
 };
 use output::{Chunk, Output};
@@ -46,6 +48,7 @@ struct Bash {
     pty: Option<bool>,
     name: Option<String>,
     ready: Option<service::Ready>,
+    notify: Option<String>,
     workdir: Option<String>,
     timeout: Option<u64>,
     yield_time_ms: Option<u64>,
@@ -125,6 +128,7 @@ struct Job {
 struct State {
     output: Output,
     notice: Notice,
+    notifications: notices::Notifications,
     ready: bool,
     end: Option<End>,
     stopping: bool,
@@ -269,46 +273,6 @@ fn add_chunk(result: &mut Value, chunk: Chunk) {
 }
 
 impl Jobs {
-    pub(crate) fn push_result(&self, id: u64) -> Option<Value> {
-        let job = self.get(id).ok()?;
-        let ws = Workspace::shell(false, Instant::now() + OBSERVE).ok()?;
-        let state = job.state.lock().unwrap();
-        (job.authorized(&ws) && state.notice.pending()).then(|| job.completion(&state))
-    }
-
-    pub(crate) fn completions(&self, before: Instant) -> (Vec<Value>, Batch) {
-        let jobs: Vec<_> = self
-            .registry
-            .lock()
-            .unwrap()
-            .finished
-            .iter()
-            .filter(|j| {
-                j.started < before
-                    && self.destination.accepts(&j.owner)
-                    && j.state.lock().unwrap().notice.pending()
-            })
-            .cloned()
-            .collect();
-        let mut batch = Batch::default();
-        let mut items = Vec::new();
-        if !jobs.is_empty()
-            && let Ok(ws) = Workspace::shell(false, Instant::now() + OBSERVE)
-        {
-            for job in jobs {
-                let state = job.state.lock().unwrap();
-                if !job.authorized(&ws) || !batch.claim(&state.notice) {
-                    continue;
-                }
-                items.push(job.completion(&state));
-                if items.len() == 8 {
-                    break;
-                }
-            }
-        }
-        (items, batch)
-    }
-
     fn get(&self, id: u64) -> Result<Arc<Job>> {
         let registry = self.registry.lock().unwrap();
         registry
@@ -426,6 +390,7 @@ impl Jobs {
             ensure!(spec.ready.is_none(), "ready requires a service name");
         }
         let startup = spec.ready.map(service::Ready::prepare).transpose()?;
+        let watch = spec.notify.map(notify::Watch::new).transpose()?;
         let ws = Workspace::shell(true, deadline)?;
         let cwd = ws.workdir(spec.workdir.as_deref().unwrap_or("."))?;
         let immediate = spec.background || suffix.is_some() || observation.is_zero();
@@ -487,6 +452,7 @@ impl Jobs {
                 output,
                 timeout_seconds,
                 startup,
+                watch,
             ));
             if let Some(receipt) = receipt {
                 return Ok(receipt);
@@ -504,6 +470,7 @@ impl Jobs {
         mut output: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
         seconds: u64,
         startup: Option<(service::Probe, Option<service::Log>)>,
+        mut watch: Option<notify::Watch>,
     ) {
         let mut starting = startup.is_some();
         let (probe, mut log) = match startup {
@@ -521,13 +488,21 @@ impl Jobs {
             let mut buf = [0u8; 16384];
             loop {
                 let n = output.read(&mut buf).await?;
+                let bytes = &buf[..n];
+                let background = {
+                    let mut state = job.state.lock().unwrap();
+                    state.output.push(bytes);
+                    watch.is_some() && state.notice.pending()
+                };
+                if let Some(matcher) = watch.take() {
+                    watch = matcher.observe(&job, bytes, background).await;
+                }
                 if n == 0 {
                     log.take();
                     return Ok::<_, std::io::Error>(());
                 }
-                job.state.lock().unwrap().output.push(&buf[..n]);
                 if let Some(matcher) = log.take() {
-                    log = matcher.observe(&buf[..n]).await?;
+                    log = matcher.observe(bytes).await?;
                 }
             }
         };

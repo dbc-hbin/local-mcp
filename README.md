@@ -141,7 +141,9 @@ if (page.next_cursor) text(await tool.grep({ cursor: page.next_cursor }));
 
 - `read`는 UTF-8 텍스트 또는 정렬된 한 단계 폴더 목록을 반환한다. `:N`, `:N-M`, `:N-`, `:-N`, `:N+개수`, `:1-3,7-8`, `:raw`를 지원한다. 실제 동명 파일을 우선하며 선택한 줄은 파일 순서로 한 번씩 반환한다. 텍스트 출력은 512 KiB 이하다.
 - PNG, JPEG, GIF, WebP는 `image(await tool.read({path: "photo.png"}))`로 출력한다. 입력은 최대 8 MiB이며 디코딩 한도가 적용된다.
-- `grep`은 기본적으로 정규식을 사용한다. 고정 문자열은 `literal: true`를 지정한다. `glob`과 `grep`은 `.gitignore`를 적용하고 `hits`, `next_cursor`, `truncated`, `scan`을 반환한다. 기본 50건, 최대 500건씩 조회한다. 다음 페이지에는 같은 도구에 `cursor`와 선택적 `limit`만 전달한다. 커서는 최초 결과를 가리키며 15분 경과, 최근 8개 스냅샷에서 밀려난 경우, 승인 설정 변경 시 만료된다.
+- `grep`은 대소문자를 구분하는 정규식 검색이 기본이다. `case: false`로 대소문자를 무시하고 `literal: true`로 고정 문자열을 찾는다. 정규식 문법이 틀리면 고정 문자열로 검색하고 `scan.warning`에 알린다. `skip`은 일치한 **파일** 수만큼 건너뛴다.
+- `glob`과 `grep`은 경로를 생략하면 작업 폴더를 검색한다. `path: "src;tests;!**/*.tmp"`처럼 여러 경로와 제외 패턴을 지정할 수 있다. 여러 경로 중 없는 경로는 `scan.missing`에 표시한다. `*.rs`는 하위 폴더도 검색한다. `.gitignore`를 무시하려면 `gitignore: false`를 쓴다. `.git`과 데몬 데이터는 계속 제외한다. `glob`은 기본으로 숨김 파일을 포함하며 `hidden: false`로 제외한다.
+- 두 도구는 `hits`, `next_cursor`, `truncated`, `scan`을 반환한다. 기본 50건, 최대 500건씩 조회한다. 다음 페이지에는 같은 도구에 `cursor`와 선택적 `limit`만 전달한다. 커서는 최초 결과를 가리키며 15분 경과, 최근 8개 스냅샷에서 밀려난 경우, 승인 설정 변경 시 만료된다.
 
 파일 변경이 필요하면 `lmcp config set read-only false`로 허용한 뒤 **`exec`에서만** 실행한다. 아래 예시는 작업 폴더에 파일을 만들거나 덮어쓴다.
 
@@ -174,6 +176,8 @@ text(await tool.bash({ command: "printf 'ready\n'; exit 7", workdir: "." }));
 ```
 
 `background: true` 또는 끝의 `&`는 작업을 시작하고 바로 ID를 돌려준다. `pty: true`는 실제 터미널을 할당한다. 작업이 살아 있는 동안 같은 ID로 입력하면 그 프로세스의 현재 디렉터리와 환경이 유지된다.
+
+`notify: "^READY"`처럼 정규식을 지정하면 백그라운드 전환 후 일치하는 출력 줄을 작업당 최대 8개까지 받는다. `notify`만으로 작업이 백그라운드로 전환되지는 않는다. 정규식은 1~4096바이트이며 4096바이트를 넘는 줄은 건너뛴다. stdio의 `notifications/local-mcp/job_output`과 다음 성공 응답의 `job_notifications`에 같은 줄이 오면 `id`와 `sequence` 쌍으로 중복을 제거한다. 원본 출력은 `tool.wait`로 수집할 수 있다.
 
 일반 명령도 기본 1초 안에 끝나지 않으면 ID를 반환하고 계속 실행한다. 이렇게 넘긴 작업이 끝나면 별도 `tool.wait` 호출 없이 다음과 같이 결과를 받는다.
 
@@ -350,7 +354,7 @@ Computer는 macOS 접근성·화면 기록 권한을 자동으로 요청하지 �
 ### 검색·문서·결과
 
 - `tool.read`는 DOCX·XLSX·PPTX와 macOS의 텍스트 PDF를 읽는다. 암호화된 PDF와 512쪽을 넘는 PDF는 거절한다. `outline:true`는 선언 후보와 줄 번호만 반환한다. `hash:true`는 파일 원본의 BLAKE3 지문과 결과를 반환한다. 문서·해시·구조 요약 입력은 최대 8 MiB다.
-- `lmcp config set semantic true`는 macOS 영어 문장 임베딩이 설치된 경우에만 가능하다. `tool.find({query:"where is the local server started",path:"src"})`는 영어가 포함된 줄을 파일당 최대 24개, 총 256개까지 비교한다. 잘림과 누락은 `scan`과 `truncated`에 표시한다. 문자 그대로 찾을 때는 `tool.grep`을 쓴다.
+- `lmcp config set semantic true`는 macOS 영어 문장 임베딩이 설치된 경우에만 가능하다. `tool.find({query:"where is the local server started",path:"src",grep_keywords:["serve"]})`는 영어가 포함된 줄을 파일당 최대 24개, 총 256개까지 비교한다. `grep_keywords`를 지정하면 후보 중 해당 문자열을 포함한 줄을 먼저 보여준다. 잘림과 누락은 `scan`과 `truncated`에 표시한다. 문자 그대로 찾을 때는 `tool.grep`을 쓴다.
 - `tool.read({path:"git://status"})`, `git://diff`, `git://log`는 첫 승인 폴더의 저장소를 읽는다. 연결된 작업 트리나 별도 객체 저장소 등 경로가 간접 참조인 경우 거절한다.
 - `preview_bytes`를 지정하면 한도를 넘는 결과를 `local://ID.log`에 보관한다. `:30-80` 또는 `:bytes=0+4096`을 붙여 부분 조회한다. 보관 한도는 파일당 64 MiB, 총 256 MiB·1,024개, 최대 24시간이다. 권한 변경 후 이전 URI는 사용할 수 없다.
 - 셀의 명시적 출력 한도는 16 MiB다. 클라이언트는 별도 메시지 한도가 있다. JS SDK의 stdio 수신 한도가 10 MiB라면 `new StdioClientTransport({command, args, maxBufferSize: 32 * 1024 * 1024})`처럼 늘리거나 결과를 나눠 읽는다. JSON 인코딩 후 크기도 고려한다.
@@ -364,7 +368,9 @@ text(await tool.todo({project:"app",op:"done",task:"build",revision:1}));
 store("result", {passed:true}, "app");
 ```
 
-`tool.todo({project:"app"})`은 읽기 전용으로도 조회한다. `init`, `append`, `start`, `done`으로 수정하며 계획은 재시작 후에도 남는다. `load("result","app")`로 읽는 공유 값은 메모리에만 남는다. 이름 있는 서비스는 `tool.bash({name:"dev",command:"npm run dev",ready:{log:"ready",port:3000,timeout:30}})`처럼 실행한다. 로그와 포트를 모두 지정하면 두 조건이 모두 필요하다. 서비스에는 명령 자체의 `timeout`, `background`나 끝의 `&`를 넣지 않는다. `ready`를 확인한 뒤 사용한다.
+`tool.todo({project:"app"})`은 읽기 전용으로도 조회한다. 계획은 재시작 후에도 남는다. 기존 계획을 `init`으로 교체하려면 현재 `revision`이 필요하다. 단계별 계획은 `items` 대신 `list: [{phase:"Build",items:["compile","link"]}]`로 시작한다. `append`에 `phase`를 생략하면 진행 중인 단계나 마지막 단계에 추가한다. `start`는 작업 하나를 받는다. `done`, `drop`, `rm`은 `task`에 작업명 하나나 배열을 받으며, `phase`만 지정하면 단계 전체에 적용한다. `rm`은 삭제하고 `drop`은 `abandoned` 상태로 남긴다. 이 상태가 있는 계획은 이전 버전에서 읽을 수 없다.
+
+`load("result","app")`로 읽는 공유 값은 메모리에만 남는다. 이름 있는 서비스는 `tool.bash({name:"dev",command:"npm run dev",ready:{log:"ready",host:"localhost",port:3000,timeout:30}})`처럼 실행한다. `host`는 `port`와 함께 쓰며 `localhost`나 루프백 IP만 허용한다. 로그와 포트를 모두 지정하면 두 조건이 모두 필요하다. 서비스에는 명령 자체의 `timeout`, `background`나 끝의 `&`를 넣지 않는다. `ready`를 확인한 뒤 사용한다.
 
 ## macOS ARM64 패키지
 

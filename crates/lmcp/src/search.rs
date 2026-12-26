@@ -37,6 +37,8 @@ pub(crate) fn available() -> bool {
 #[serde(deny_unknown_fields)]
 struct Find {
     query: String,
+    #[serde(default)]
+    grep_keywords: Vec<String>,
     path: Option<String>,
     limit: Option<usize>,
 }
@@ -53,6 +55,10 @@ struct Args {
     path: Option<String>,
     pattern: Option<String>,
     literal: Option<bool>,
+    case: Option<bool>,
+    skip: Option<usize>,
+    hidden: Option<bool>,
+    gitignore: Option<bool>,
     cursor: Option<String>,
     limit: Option<usize>,
 }
@@ -77,6 +83,10 @@ struct Stats {
     omitted: usize,
     clipped: usize,
     partial: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'static str>,
 }
 
 struct Snapshot {
@@ -92,14 +102,34 @@ struct Snapshot {
 impl Search {
     pub(crate) fn find(&self, ws: &Workspace, args: Value) -> Result<Value> {
         ensure!(ws.semantic(), "semantic search is unavailable");
-        let Find { query, path, limit } = serde_json::from_value(args)?;
+        let Find {
+            query,
+            grep_keywords,
+            path,
+            limit,
+        } = serde_json::from_value(args)?;
         let limit = limit.unwrap_or(8);
         ensure!(
             !query.trim().is_empty() && query.len() <= 1024 && (1..=64).contains(&limit),
             "expected query up to 1024 bytes and limit 1..64"
         );
+        ensure!(
+            grep_keywords.len() <= 32
+                && grep_keywords
+                    .iter()
+                    .all(|s| !s.trim().is_empty() && s.len() <= 256),
+            "expected at most 32 non-empty grep_keywords of up to 256 bytes each"
+        );
         let scope = path.unwrap_or_else(|| ".".into());
-        let scan = Scan::run(ws, &scope, None, true)?;
+        let scan = Scan::run(
+            ws,
+            &scope,
+            None,
+            Options {
+                semantic: true,
+                ..Default::default()
+            },
+        )?;
         let texts: Vec<_> = scan
             .hits
             .iter()
@@ -116,6 +146,12 @@ impl Search {
             .filter_map(|(hit, score)| score.map(|s| (s, hit)))
             .collect();
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if !grep_keywords.is_empty() {
+            // Prefer verbatim evidence, preserving embedding order within each group.
+            ranked.sort_by_cached_key(|(_, hit)| {
+                !matches!(hit, Hit::Line { text, .. } if grep_keywords.iter().any(|word| text.contains(word)))
+            });
+        }
         let total = ranked.len();
         let hits = ranked
             .into_iter()
@@ -159,6 +195,10 @@ impl Search {
             path,
             pattern,
             literal,
+            case,
+            skip,
+            hidden,
+            gitignore,
             cursor,
             limit,
         } = serde_json::from_value(args)?;
@@ -166,7 +206,13 @@ impl Search {
         ensure!((1..=500).contains(&limit), "limit must be 1..500");
         let (snapshot, start) = if let Some(cursor) = cursor {
             ensure!(
-                path.is_none() && pattern.is_none() && literal.is_none(),
+                path.is_none()
+                    && pattern.is_none()
+                    && literal.is_none()
+                    && case.is_none()
+                    && skip.is_none()
+                    && hidden.is_none()
+                    && gitignore.is_none(),
                 "cursor only accepts limit"
             );
             let (id, offset) = cursor.split_once(':').context("invalid cursor")?;
@@ -187,25 +233,54 @@ impl Search {
             ensure!(start < snapshot.hits.len(), "invalid cursor offset");
             (snapshot, start)
         } else {
+            let mut warning = None;
             let regex = if name == "grep" {
+                ensure!(hidden.is_none(), "hidden is only valid for glob");
                 let pattern = pattern.context("grep requires pattern")?;
                 ensure!(pattern.len() <= 4096, "pattern too long");
-                let pattern = if literal.unwrap_or(false) {
-                    regex::escape(&pattern)
-                } else {
-                    pattern
+                let compile = |source: String| {
+                    self.pattern(if case == Some(false) {
+                        format!("(?i){source}")
+                    } else {
+                        source
+                    })
                 };
-                Some(self.pattern(pattern)?)
+                Some(if literal.unwrap_or(false) {
+                    compile(regex::escape(&pattern))?
+                } else {
+                    match compile(pattern.clone()) {
+                        Err(e)
+                            if matches!(
+                                e.downcast_ref::<regex::Error>(),
+                                Some(regex::Error::Syntax(_))
+                            ) =>
+                        {
+                            warning = Some("Invalid regex; searched as literal text");
+                            compile(regex::escape(&pattern))?
+                        }
+                        result => result?,
+                    }
+                })
             } else {
                 ensure!(
-                    pattern.is_none() && literal.is_none(),
-                    "glob only accepts path and limit"
+                    pattern.is_none() && literal.is_none() && case.is_none() && skip.is_none(),
+                    "pattern, literal, case and skip are only valid for grep"
                 );
-                ensure!(path.is_some(), "glob requires path");
                 None
             };
             let scope = path.unwrap_or_else(|| ".".into());
-            let scan = Scan::run(ws, &scope, regex, false)?;
+            let mut scan = Scan::run(
+                ws,
+                &scope,
+                regex,
+                Options {
+                    skip: skip.unwrap_or(0),
+                    exclude_hidden: hidden == Some(false),
+                    no_ignore: gitignore == Some(false),
+                    ..Default::default()
+                },
+            )?;
+            scan.stats.warning = warning;
             ws.check()?;
             let snapshot = Arc::new(Snapshot {
                 id: Uuid::new_v4(),
@@ -294,11 +369,21 @@ fn open(dir: &Dir, name: &str, expected: &Metadata) -> Result<File> {
     Ok(file)
 }
 
+#[derive(Default)]
+struct Options {
+    semantic: bool,
+    skip: usize,
+    exclude_hidden: bool,
+    no_ignore: bool,
+}
+
 struct Scan<'a> {
     ws: &'a Workspace,
-    semantic: bool,
+    options: Options,
     regex: Option<Regex>,
     glob: Option<GlobSet>,
+    exclude: GlobSet,
+    seen: Option<std::collections::HashSet<(u64, u64)>>,
     recursive: bool,
     ignores: Vec<Gitignore>,
     ignore_bytes: usize,
@@ -310,11 +395,58 @@ struct Scan<'a> {
 }
 
 impl<'a> Scan<'a> {
-    fn run(ws: &'a Workspace, scope: &str, regex: Option<Regex>, semantic: bool) -> Result<Self> {
+    fn run(ws: &'a Workspace, scope: &str, regex: Option<Regex>, options: Options) -> Result<Self> {
         ensure!(
             !scope.is_empty() && scope.len() <= 4096 && !scope.contains('\0'),
             "invalid search path"
         );
+        let mut paths = Vec::new();
+        let mut exclude = GlobSetBuilder::new();
+        if options.semantic {
+            paths.push(scope);
+        } else {
+            for (i, part) in scope.split(';').map(str::trim).enumerate() {
+                ensure!(i < 64 && !part.is_empty(), "expected 1..64 search paths");
+                if let Some(pattern) = part.strip_prefix('!') {
+                    ensure!(!pattern.is_empty(), "empty exclusion");
+                    exclude.add(GlobBuilder::new(pattern).literal_separator(true).build()?);
+                } else {
+                    paths.push(part);
+                }
+            }
+            ensure!(
+                !paths.is_empty(),
+                "expected a search path before exclusions"
+            );
+        }
+        let mut scan = Self {
+            ws,
+            options,
+            regex,
+            glob: None,
+            exclude: exclude.build()?,
+            seen: (paths.len() > 1).then(Default::default),
+            recursive: true,
+            ignores: vec![],
+            ignore_bytes: 0,
+            entries: 0,
+            hit_bytes: 0,
+            hits: vec![],
+            stats: Stats::default(),
+            stopped: false,
+        };
+        for path in paths {
+            if scan.stopped {
+                break;
+            }
+            scan.ignores.clear();
+            scan.search_path(path)?;
+        }
+        Ok(scan)
+    }
+
+    fn search_path(&mut self, scope: &str) -> Result<()> {
+        let ws = self.ws;
         ensure!(
             !Path::new(scope)
                 .components()
@@ -324,7 +456,12 @@ impl<'a> Scan<'a> {
         let (base, glob, recursive) = if let Some(index) = scope.find(['*', '?', '[', '{']) {
             let split = scope[..index].rfind('/').map_or(0, |i| i + 1);
             let pattern = &scope[split..];
-            let glob = GlobBuilder::new(pattern).literal_separator(true).build()?;
+            let pattern = if split == 0 && !pattern.contains('/') {
+                format!("**/{pattern}")
+            } else {
+                pattern.to_owned()
+            };
+            let glob = GlobBuilder::new(&pattern).literal_separator(true).build()?;
             let set = GlobSetBuilder::new().add(glob).build()?;
             (
                 &scope[..split],
@@ -335,20 +472,8 @@ impl<'a> Scan<'a> {
             (scope, None, true)
         };
         let (root, relative) = ws.resolve(base)?;
-        let mut scan = Self {
-            ws,
-            semantic,
-            regex,
-            glob,
-            recursive,
-            ignores: vec![],
-            ignore_bytes: 0,
-            entries: 0,
-            hit_bytes: 0,
-            hits: vec![],
-            stats: Stats::default(),
-            stopped: false,
-        };
+        self.glob = glob;
+        self.recursive = recursive;
         let mut dir = root.try_clone()?;
         let mut local = PathBuf::new();
         let mut display = PathBuf::from(base);
@@ -363,29 +488,36 @@ impl<'a> Scan<'a> {
             let name = name.to_str().context("invalid search path")?;
             ws.check()?;
             ensure!(!name.eq_ignore_ascii_case(".git"), "cannot search .git");
-            scan.load_ignore(&dir, &local)?;
+            self.load_ignore(&dir, &local)?;
             local.push(name);
-            let meta = dir.symlink_metadata(name)?;
+            let meta = match dir.symlink_metadata(name) {
+                Err(e) if e.kind() == ErrorKind::NotFound && self.seen.is_some() => {
+                    self.stats.missing.push(scope.to_owned());
+                    return Ok(());
+                }
+                result => result?,
+            };
             ensure!(!ws.is_private(&meta), "daemon data is private");
             ensure!(meta.is_file() || meta.is_dir(), "unsupported search target");
-            if scan.ignored(&local, meta.is_dir()) {
-                return Ok(scan);
+            if self.ignored(&local, meta.is_dir()) {
+                return Ok(());
             }
             if meta.is_file() {
                 ensure!(
-                    scan.glob.is_none() && local == relative,
+                    self.glob.is_none() && local == relative,
                     "expected a directory"
                 );
-                scan.file(&dir, name, &meta, scope)?;
-                return Ok(scan);
+                return self.file(&dir, name, &meta, scope);
             }
             dir = Dir::from_std_file(open(&dir, name, &meta)?.into_std());
         }
-        scan.walk(&dir, &local, &display, Path::new(""), 0)?;
-        Ok(scan)
+        self.walk(&dir, &local, &display, Path::new(""), 0)
     }
 
     fn load_ignore(&mut self, dir: &Dir, local: &Path) -> Result<()> {
+        if self.options.no_ignore {
+            return Ok(());
+        }
         let meta = match dir.symlink_metadata(".gitignore") {
             Ok(meta) => meta,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -414,6 +546,16 @@ impl<'a> Scan<'a> {
     }
 
     fn ignored(&self, local: &Path, directory: bool) -> bool {
+        if self.exclude.is_match(local) {
+            return true;
+        }
+        if self.options.exclude_hidden
+            && local
+                .file_name()
+                .is_some_and(|s| s.as_encoded_bytes().starts_with(b"."))
+        {
+            return true;
+        }
         self.ignores
             .iter()
             .rev()
@@ -486,8 +628,15 @@ impl<'a> Scan<'a> {
     }
 
     fn file(&mut self, dir: &Dir, name: &str, meta: &Metadata, path: &str) -> Result<()> {
+        if self
+            .seen
+            .as_mut()
+            .is_some_and(|seen| !seen.insert((meta.dev(), meta.ino())))
+        {
+            return Ok(());
+        }
         self.stats.files += 1;
-        if self.regex.is_none() && !self.semantic {
+        if self.regex.is_none() && !self.options.semantic {
             self.hit_bytes += path.len();
             self.hits.push(Hit::Path(path.to_owned()));
             self.stopped = self.full();
@@ -534,12 +683,18 @@ impl<'a> Scan<'a> {
             ) {
                 continue;
             }
-            if self.hits.len() - before >= if self.semantic { 24 } else { 256 } {
+            if self.options.skip > 0 {
+                self.options.skip -= 1;
+                return Ok(());
+            }
+            if self.hits.len() - before >= if self.options.semantic { 24 } else { 256 } {
                 self.stats.omitted += 1;
                 self.stats.partial = true;
                 continue;
             }
-            let mut end = line.len().min(if self.semantic { 512 } else { 2048 });
+            let mut end = line
+                .len()
+                .min(if self.options.semantic { 512 } else { 2048 });
             while !line.is_char_boundary(end) {
                 end -= 1;
             }
@@ -562,6 +717,7 @@ impl<'a> Scan<'a> {
     }
 
     fn full(&self) -> bool {
-        self.hits.len() >= if self.semantic { 256 } else { MAX_HITS } || self.hit_bytes >= 4 << 20
+        self.hits.len() >= if self.options.semantic { 256 } else { MAX_HITS }
+            || self.hit_bytes >= 4 << 20
     }
 }
